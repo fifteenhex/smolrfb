@@ -24,6 +24,10 @@
  * No encryption or authentication: bind to loopback and tunnel over ssh.
  *
  * Not threaded. One thread calls smolrfb_poll() in a loop.
+ *
+ * Sound goes out through QEMU's audio extension (pseudo-encoding -259),
+ * which gtk-vnc viewers speak; see smolrfb_audio_push(). A client that
+ * does not list -259 sees exactly the byte stream it saw before.
  */
 
 #include <linux/in.h>
@@ -47,8 +51,53 @@
 #define SMOLRFB_MSG_KEY			4
 #define SMOLRFB_MSG_POINTER		5
 #define SMOLRFB_MSG_CUT_TEXT		6
+#define SMOLRFB_MSG_QEMU		255
 
 #define SMOLRFB_ENC_RAW			0
+
+/*
+ * QEMU's audio extension, as QEMU's own ui/vnc.c serves it (that file is
+ * the reference; there is no other written spec).
+ *
+ * A client lists pseudo-encoding -259 in SetEncodings; the server
+ * acknowledges with a FramebufferUpdate holding one rectangle of that
+ * encoding and no payload. Then, client to server, all big-endian:
+ *
+ *	u8 255, u8 1, u16 0				enable
+ *	u8 255, u8 1, u16 1				disable
+ *	u8 255, u8 1, u16 2, u8 fmt, u8 channels, u32 freq	set format
+ *
+ * fmt 0..5 is U8 S8 U16 S16 U32 S32, channels 1 or 2, freq at most
+ * 48000. Server to client:
+ *
+ *	u8 255, u8 1, u16 1				begin
+ *	u8 255, u8 1, u16 2, u32 length, length bytes	data
+ *	u8 255, u8 1, u16 0				end
+ *
+ * The samples in a data message are interleaved and LITTLE-endian
+ * whatever the wire order of the headers (QEMU fixes big_endian = false
+ * in the client's audsettings). Until it says otherwise a client gets
+ * what QEMU defaults to: S16, two channels, 44100 Hz.
+ */
+#define SMOLRFB_ENC_QEMU_AUDIO		((uint32_t) -259)
+#define SMOLRFB_QEMU_AUDIO		1	/* the submessage, both ways */
+#define SMOLRFB_QAUD_ENABLE		0	/* client */
+#define SMOLRFB_QAUD_DISABLE		1
+#define SMOLRFB_QAUD_SET_FORMAT		2
+#define SMOLRFB_QAUD_END		0	/* server */
+#define SMOLRFB_QAUD_BEGIN		1
+#define SMOLRFB_QAUD_DATA		2
+
+enum smolrfb_audio_fmt {
+	SMOLRFB_AUDIO_U8,
+	SMOLRFB_AUDIO_S8,
+	SMOLRFB_AUDIO_U16,
+	SMOLRFB_AUDIO_S16,
+	SMOLRFB_AUDIO_U32,
+	SMOLRFB_AUDIO_S32,
+};
+
+#define SMOLRFB_AUDIO_MAX_FREQ		48000
 
 /*
  * The socket is non-blocking and a client can dribble the version string
@@ -100,6 +149,22 @@ struct smolrfb_client {
 	 */
 	uint32_t drop;
 
+	/*
+	 * QEMU audio. au_offered: listed -259, so 255/1 messages are legal.
+	 * au_on: sent enable, so it gets data. au_begun: it was sent begin
+	 * and not end since. au_gen orders the enables, so the first
+	 * client decides the stream's rate.
+	 */
+	uint8_t au_offered, au_on, au_begun;
+	uint8_t au_fmt, au_ch;
+	uint32_t au_freq;
+	uint32_t au_gen;
+	/* For a client whose rate is not the stream's: see smolrfb_audio_push */
+	uint64_t au_pos;
+	int16_t au_prev[2];
+	uint32_t au_rate;	/* the stream's rate at the last push */
+	uint32_t au_dropped;	/* data messages not sent: client too far behind */
+
 	const char *why;	/* why it died, for the log */
 };
 
@@ -121,6 +186,7 @@ struct smolrfb {
 	struct smolrfb_input input;
 	struct smolrfb_client cl[SMOLRFB_MAX_CLIENTS];
 	int nclients;
+	uint32_t au_gen;
 };
 
 static inline void smolrfb_client_kill(struct smolrfb_client *c)
@@ -402,7 +468,8 @@ static inline size_t smolrfb_handle_message(struct smolrfb *s,
 		return 20;
 
 	case SMOLRFB_MSG_SET_ENCODINGS: {
-		unsigned int cnt;
+		unsigned int cnt, i;
+		int audio = 0;
 		size_t need;
 
 		if (n < 4)
@@ -411,7 +478,29 @@ static inline size_t smolrfb_handle_message(struct smolrfb *s,
 		need = 4 + (size_t) cnt * 4;
 		if (n < need)
 			return 0;
-		/* Ignored: raw is all we send and clients must take it */
+		/*
+		 * Raw is all we send and clients must take it, so the only
+		 * entry that changes anything is QEMU audio.
+		 */
+		for (i = 0; i < cnt; i++)
+			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_QEMU_AUDIO)
+				audio = 1;
+		c->au_offered = (uint8_t) audio;
+		if (!audio) {
+			/* It can no longer parse what we would send */
+			c->au_on = 0;
+			c->au_begun = 0;
+			return need;
+		}
+		/* The ack, as QEMU sends it: one empty rectangle of -259 */
+		smolrfb_out_u8(c, 0);
+		smolrfb_out_u8(c, 0);
+		smolrfb_out_u16(c, 1);
+		smolrfb_out_u16(c, 0);
+		smolrfb_out_u16(c, 0);
+		smolrfb_out_u16(c, (uint16_t) s->w);
+		smolrfb_out_u16(c, (uint16_t) s->h);
+		smolrfb_out_u32(c, SMOLRFB_ENC_QEMU_AUDIO);
 		return need;
 	}
 
@@ -461,6 +550,67 @@ static inline size_t smolrfb_handle_message(struct smolrfb *s,
 		c->drop = len - (uint32_t) have;
 		return 8 + have;
 	}
+
+	case SMOLRFB_MSG_QEMU:
+		if (n < 2)
+			return 0;
+		if (p[1] != SMOLRFB_QEMU_AUDIO) {
+			smolrfb_die(c, "unknown QEMU client submessage");
+			return 0;
+		}
+		/* QEMU drops the client too: it cannot know the length */
+		if (!c->au_offered) {
+			smolrfb_die(c, "QEMU audio message without the encoding");
+			return 0;
+		}
+		if (n < 4)
+			return 0;
+		switch (smolrfb_get16(p + 2)) {
+		case SMOLRFB_QAUD_ENABLE:
+			if (!c->au_on) {
+				c->au_on = 1;
+				c->au_gen = ++s->au_gen;
+				c->au_rate = 0;
+				c->au_prev[0] = c->au_prev[1] = 0;
+				fprintf(stderr, "smolrfb: client enabled audio, "
+					"format %u, %u channels, %u Hz\n",
+					c->au_fmt, c->au_ch,
+					(unsigned int) c->au_freq);
+			}
+			return 4;
+		case SMOLRFB_QAUD_DISABLE:
+			/* QEMU says nothing back; the client stops by itself */
+			c->au_on = 0;
+			c->au_begun = 0;
+			return 4;
+		case SMOLRFB_QAUD_SET_FORMAT: {
+			uint32_t freq;
+
+			if (n < 10)
+				return 0;
+			freq = smolrfb_get32(p + 6);
+			if (p[4] > SMOLRFB_AUDIO_S32) {
+				smolrfb_die(c, "unknown QEMU audio format");
+				return 0;
+			}
+			if (p[5] != 1 && p[5] != 2) {
+				smolrfb_die(c, "QEMU audio wants neither 1 nor 2 channels");
+				return 0;
+			}
+			if (!freq || freq > SMOLRFB_AUDIO_MAX_FREQ) {
+				smolrfb_die(c, "QEMU audio rate out of range");
+				return 0;
+			}
+			c->au_fmt = p[4];
+			c->au_ch = p[5];
+			c->au_freq = freq;
+			c->au_rate = 0;
+			return 10;
+		}
+		default:
+			smolrfb_die(c, "unknown QEMU audio message");
+			return 0;
+		}
 
 	default: {
 		/* No length to skip past, so the stream is lost */
@@ -691,6 +841,235 @@ static inline void smolrfb_damage_all(struct smolrfb *s)
 	smolrfb_damage(s, 0, 0, s->w, s->h);
 }
 
+/*
+ * ---- sound -------------------------------------------------------------
+ *
+ * What the clients want: the number with audio enabled, and in *fmt,
+ * *channels and *freq what the FIRST enabled of them asked for (any
+ * pointer may be NULL). Make the stream at that *freq; a client that
+ * asked for another rate still gets one, converted crudely here. The
+ * first rather than the latest, so that a second viewer joining or
+ * leaving never disturbs the first. Zero clients: nobody to make sound
+ * for.
+ */
+static inline int smolrfb_audio_clients(const struct smolrfb *s,
+					int *fmt, int *channels,
+					uint32_t *freq)
+{
+	const struct smolrfb_client *best = NULL;
+	int i, n = 0;
+
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++) {
+		const struct smolrfb_client *c = &s->cl[i];
+
+		if (c->st != SMOLRFB_C_READY || !c->au_on)
+			continue;
+		n++;
+		if (!best || (int32_t) (c->au_gen - best->au_gen) < 0)
+			best = c;
+	}
+	if (best) {
+		if (fmt)
+			*fmt = best->au_fmt;
+		if (channels)
+			*channels = best->au_ch;
+		if (freq)
+			*freq = best->au_freq;
+	}
+
+	return n;
+}
+
+/* One frame in the client's format; returns the bytes written */
+static inline size_t smolrfb_audio_pack(const struct smolrfb_client *c,
+					int l, int r, uint8_t *d)
+{
+	int v[2] = { l, r };
+	size_t k = 0;
+	int ch;
+
+	/* Mono is the mean, not the left */
+	if (c->au_ch == 1)
+		v[0] = (l + r) >> 1;
+
+	for (ch = 0; ch < c->au_ch; ch++) {
+		uint16_t u = (uint16_t) (int16_t) v[ch];
+
+		switch (c->au_fmt) {
+		case SMOLRFB_AUDIO_U8:
+			d[k++] = (uint8_t) ((u >> 8) ^ 0x80);
+			break;
+		case SMOLRFB_AUDIO_S8:
+			d[k++] = (uint8_t) (u >> 8);
+			break;
+		case SMOLRFB_AUDIO_U16:
+			u ^= 0x8000;
+			/* fall through */
+		case SMOLRFB_AUDIO_S16:
+			d[k++] = (uint8_t) u;
+			d[k++] = (uint8_t) (u >> 8);
+			break;
+		case SMOLRFB_AUDIO_U32:
+			u ^= 0x8000;
+			/* fall through */
+		case SMOLRFB_AUDIO_S32:
+			/* 16 bits in the top half; the low half is silence */
+			d[k++] = 0;
+			d[k++] = 0;
+			d[k++] = (uint8_t) u;
+			d[k++] = (uint8_t) (u >> 8);
+			break;
+		}
+	}
+
+	return k;
+}
+
+static inline void smolrfb_audio_msg(struct smolrfb_client *c, uint16_t op)
+{
+	smolrfb_out_u8(c, SMOLRFB_MSG_QEMU);
+	smolrfb_out_u8(c, SMOLRFB_QEMU_AUDIO);
+	smolrfb_out_u16(c, op);
+}
+
+/*
+ * Hand n frames of interleaved stereo S16 at `rate` Hz to every client
+ * that enabled audio, converted to the format each asked for. The first
+ * data after silence is preceded by begin. Sent straight away rather
+ * than at the next poll, because every millisecond here is latency.
+ *
+ * Make `rate` what smolrfb_audio_clients() says. A client that wants
+ * another rate gets a linear conversion, which is enough to keep a
+ * second viewer working and no better: it neither filters nor tracks a
+ * clock.
+ *
+ * Like QEMU, data for a client already a second or a whole frame
+ * behind is dropped (and counted in au_dropped) instead of queued
+ * without limit; a client that far behind is not hearing it anyway.
+ */
+static inline void smolrfb_audio_push(struct smolrfb *s, const int16_t *lr,
+				      size_t n, uint32_t rate)
+{
+	int i;
+
+	if (!n || !rate)
+		return;
+
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++) {
+		struct smolrfb_client *c = &s->cl[i];
+		size_t fbytes = (size_t) c->au_ch *
+			(c->au_fmt <= SMOLRFB_AUDIO_S8 ? 1 :
+			 c->au_fmt <= SMOLRFB_AUDIO_S16 ? 2 : 4);
+		size_t limit = (size_t) s->w * s->h * 4 + c->au_freq * fbytes;
+		size_t nout, k, len;
+		uint8_t *buf;
+		int native;
+
+		if (c->st != SMOLRFB_C_READY || !c->au_on)
+			continue;
+
+		if (limit < (1 << 20))
+			limit = 1 << 20;
+		if (c->out_n >= limit) {
+			c->au_dropped++;
+			continue;
+		}
+
+		/* At most this many out of a conversion, plus one for luck */
+		/*
+		 * au_pos is where the client's next frame falls, in 32.32
+		 * stream frames counted from au_prev -- the last stream frame
+		 * of the previous push -- so lr[0] is 1.0.
+		 *
+		 * When the stream's rate changes, its next frame comes one OLD
+		 * stream frame after au_prev. For a client that was being fed
+		 * as it was, that is exactly the client's next frame: 1.0. For
+		 * one that was being converted, keep the same moment in the
+		 * new units, which is right to within the difference of the
+		 * two periods.
+		 */
+		if (c->au_rate != rate) {
+			if (!c->au_rate || c->au_rate == c->au_freq)
+				c->au_pos = 1ull << 32;
+			else
+				c->au_pos = c->au_pos / c->au_rate * rate;
+			c->au_rate = rate;
+		}
+
+		/* Fed as it is, if the rates agree and no fraction is left over */
+		native = c->au_freq == rate && c->au_pos == 1ull << 32;
+		nout = native ? n : (size_t) ((uint64_t) n * c->au_freq / rate) + 2;
+		buf = malloc(nout * fbytes);
+		if (!buf)
+			continue;
+
+		len = 0;
+		if (native) {
+			for (k = 0; k < n; k++)
+				len += smolrfb_audio_pack(c, lr[2 * k],
+							  lr[2 * k + 1],
+							  buf + len);
+		} else {
+			uint64_t step = ((uint64_t) rate << 32) / c->au_freq;
+
+			for (;;) {
+				size_t j = (size_t) (c->au_pos >> 32);
+				int64_t f = (int64_t) (c->au_pos & 0xffffffffu);
+				/* between frame j and j + 1; frame 0 is au_prev */
+				const int16_t *a = j ? lr + 2 * (j - 1) : c->au_prev;
+				const int16_t *b = j < n ? lr + 2 * j : a;
+				int l, r;
+
+				/* past lr[n - 1], or between it and next time's */
+				if (j > n || (j == n && f) || len + fbytes > nout * fbytes)
+					break;
+				l = (int) (a[0] + (((b[0] - a[0]) * f) >> 32));
+				r = (int) (a[1] + (((b[1] - a[1]) * f) >> 32));
+				len += smolrfb_audio_pack(c, l, r, buf + len);
+				c->au_pos += step;
+			}
+			c->au_pos -= (uint64_t) n << 32;
+		}
+		c->au_prev[0] = lr[2 * (n - 1)];
+		c->au_prev[1] = lr[2 * (n - 1) + 1];
+
+		if (!c->au_begun) {
+			smolrfb_audio_msg(c, SMOLRFB_QAUD_BEGIN);
+			c->au_begun = 1;
+		}
+		if (len) {
+			smolrfb_audio_msg(c, SMOLRFB_QAUD_DATA);
+			smolrfb_out_u32(c, (uint32_t) len);
+			smolrfb_out_put(c, buf, len);
+		}
+		free(buf);
+		if (c->st != SMOLRFB_C_DEAD)
+			smolrfb_client_write(c);
+	}
+}
+
+/*
+ * The sound has stopped: end to every client that was sent begin. The
+ * next push begins again. Silence that is still a stream -- an Amiga
+ * whose channels are idle -- should go on being pushed as zeros instead,
+ * so that the viewer's buffering does not restart with every pause.
+ */
+static inline void smolrfb_audio_stop(struct smolrfb *s)
+{
+	int i;
+
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++) {
+		struct smolrfb_client *c = &s->cl[i];
+
+		if (c->st != SMOLRFB_C_READY || !c->au_begun)
+			continue;
+		smolrfb_audio_msg(c, SMOLRFB_QAUD_END);
+		c->au_begun = 0;
+		if (c->st != SMOLRFB_C_DEAD)
+			smolrfb_client_write(c);
+	}
+}
+
 /* Cheap, so use it to skip rendering when nobody is looking */
 static inline int smolrfb_clients(const struct smolrfb *s)
 {
@@ -730,6 +1109,10 @@ static inline void smolrfb_accept(struct smolrfb *s)
 		c->fd = fd;
 		c->st = SMOLRFB_C_VERSION;
 		smolrfb_pf_set_native(c);
+		/* QEMU's defaults, for a client that enables without asking */
+		c->au_fmt = SMOLRFB_AUDIO_S16;
+		c->au_ch = 2;
+		c->au_freq = 44100;
 		fprintf(stderr, "smolrfb: client %d connected\n", slot);
 		smolrfb_client_reset_damage(c);
 		/* Offer 3.8; a 3.3 client answers 3.3 and we follow it */
