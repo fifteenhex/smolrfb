@@ -80,6 +80,9 @@
  * what QEMU defaults to: S16, two channels, 44100 Hz.
  */
 #define SMOLRFB_ENC_QEMU_AUDIO		((uint32_t) -259)
+/* DesktopSize: the server may change the framebuffer's size, announced as
+   an empty rectangle of this encoding carrying the new width and height. */
+#define SMOLRFB_ENC_DESKTOP_SIZE	((uint32_t) -223)
 #define SMOLRFB_QEMU_AUDIO		1	/* the submessage, both ways */
 #define SMOLRFB_QAUD_ENABLE		0	/* client */
 #define SMOLRFB_QAUD_DISABLE		1
@@ -161,6 +164,8 @@ struct smolrfb_client {
 	 * client decides the stream's rate.
 	 */
 	uint8_t au_offered, au_on, au_begun;
+	/* DesktopSize: listed it; owed an announcement of a new size */
+	uint8_t ds_offered, ds_pending;
 	uint8_t au_fmt, au_ch;
 	uint32_t au_freq;
 	uint32_t au_gen;
@@ -487,9 +492,13 @@ static inline size_t smolrfb_handle_message(struct smolrfb *s,
 		 * Raw is all we send and clients must take it, so the only
 		 * entry that changes anything is QEMU audio.
 		 */
-		for (i = 0; i < cnt; i++)
+		c->ds_offered = 0;
+		for (i = 0; i < cnt; i++) {
 			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_QEMU_AUDIO)
 				audio = 1;
+			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_DESKTOP_SIZE)
+				c->ds_offered = 1;
+		}
 		c->au_offered = (uint8_t) audio;
 		if (!audio) {
 			/* It can no longer parse what we would send */
@@ -833,6 +842,31 @@ static inline void smolrfb_framebuffer(struct smolrfb *s, const uint32_t *fb)
 }
 
 /* Overlapping calls are fine, they coalesce into one box per client */
+/*
+ * A new framebuffer size (and buffer, rows w apart). Only if every client
+ * that is connected listed DesktopSize -- one that did not would read the
+ * new picture at the old stride -- so it returns -1 and changes nothing
+ * otherwise; the caller keeps the old size and may try again later. A
+ * client connecting afterwards just gets the new size in ServerInit.
+ */
+static inline int smolrfb_resize(struct smolrfb *s, int w, int h, const uint32_t *fb)
+{
+	int i;
+
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++)
+		if (s->cl[i].st == SMOLRFB_C_READY && !s->cl[i].ds_offered)
+			return -1;
+	s->w = w;
+	s->h = h;
+	s->fb = fb;
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++)
+		if (s->cl[i].st == SMOLRFB_C_READY) {
+			s->cl[i].ds_pending = 1;
+			smolrfb_client_reset_damage(&s->cl[i]);
+		}
+	return 0;
+}
+
 static inline void smolrfb_damage(struct smolrfb *s, int x, int y, int w, int h)
 {
 	int i;
@@ -1186,6 +1220,23 @@ static inline int smolrfb_poll(struct smolrfb *s, int timeout_ms)
 
 		if (c->st != SMOLRFB_C_READY || !c->req_pending)
 			continue;
+		if (c->ds_pending) {
+			/* the new size first, as the answer to this request; the
+			   picture follows the client's next one */
+			smolrfb_out_u8(c, 0);
+			smolrfb_out_u8(c, 0);
+			smolrfb_out_u16(c, 1);
+			smolrfb_out_u16(c, 0);
+			smolrfb_out_u16(c, 0);
+			smolrfb_out_u16(c, (uint16_t) s->w);
+			smolrfb_out_u16(c, (uint16_t) s->h);
+			smolrfb_out_u32(c, SMOLRFB_ENC_DESKTOP_SIZE);
+			c->ds_pending = 0;
+			c->req_pending = 0;
+			smolrfb_client_damage(c, 0, 0, s->w, s->h);
+			smolrfb_client_write(c);
+			continue;
+		}
 		if (!smolrfb_client_has_damage(c))
 			continue;	/* incremental with nothing new: stay silent */
 		smolrfb_send_update(s, c);
