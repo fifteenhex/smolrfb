@@ -116,6 +116,11 @@ struct smolrfb_input {
 	void (*key)(void *user, uint32_t keysym, int down);
 	/* buttons is the RFB mask: bit 0 left, 1 middle, 2 right, 3/4 wheel */
 	void (*pointer)(void *user, int x, int y, unsigned int buttons);
+	/* the same, with the client's index: a server that turns absolute
+	   VNC positions into relative motion needs each client's last
+	   position, or a second viewer's moves jump. Used instead of
+	   pointer when set. */
+	void (*pointer_c)(void *user, int client, int x, int y, unsigned int buttons);
 	void *user;
 };
 
@@ -533,7 +538,11 @@ static inline size_t smolrfb_handle_message(struct smolrfb *s,
 	case SMOLRFB_MSG_POINTER:
 		if (n < 6)
 			return 0;
-		if (s->input.pointer)
+		if (s->input.pointer_c)
+			s->input.pointer_c(s->input.user, (int)(c - s->cl),
+					   smolrfb_get16(p + 2),
+					   smolrfb_get16(p + 4), p[1]);
+		else if (s->input.pointer)
 			s->input.pointer(s->input.user, smolrfb_get16(p + 2),
 					 smolrfb_get16(p + 4), p[1]);
 		return 6;
