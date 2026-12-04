@@ -83,6 +83,16 @@
 /* DesktopSize: the server may change the framebuffer's size, announced as
    an empty rectangle of this encoding carrying the new width and height. */
 #define SMOLRFB_ENC_DESKTOP_SIZE	((uint32_t) -223)
+/* Cursor (RichCursor): the server's own cursor image, which the viewer
+   draws in place of its local one -- sent fully transparent when the
+   server wants the viewer's cursor hidden (smolrfb_hide_cursor()), so a
+   machine that draws its own pointer shows only that. */
+#define SMOLRFB_ENC_RICH_CURSOR		((uint32_t) -239)
+/* QEMU's pointer type change: an empty rectangle whose x says absolute
+   (1) or relative (0); in relative mode the client sends each motion as
+   0x7FFF + dx, 0x7FFF + dy (qemu ui/vnc.c pointer_event), and gtk-vnc
+   viewers grab the pointer to do it. smolrfb_pointer_relative(). */
+#define SMOLRFB_ENC_POINTER_TYPE	((uint32_t) -257)
 #define SMOLRFB_QEMU_AUDIO		1	/* the submessage, both ways */
 #define SMOLRFB_QAUD_ENABLE		0	/* client */
 #define SMOLRFB_QAUD_DISABLE		1
@@ -166,6 +176,10 @@ struct smolrfb_client {
 	uint8_t au_offered, au_on, au_begun;
 	/* DesktopSize: listed it; owed an announcement of a new size */
 	uint8_t ds_offered, ds_pending;
+	/* Cursor: listed it; owed the (transparent) cursor. Pointer type:
+	   listed it; owed the mode; the mode it was last told (1 relative) */
+	uint8_t cur_offered, cur_pending;
+	uint8_t pt_offered, pt_pending, pt_rel;
 	uint8_t au_fmt, au_ch;
 	uint32_t au_freq;
 	uint32_t au_gen;
@@ -197,6 +211,8 @@ struct smolrfb {
 	struct smolrfb_client cl[SMOLRFB_MAX_CLIENTS];
 	int nclients;
 	uint32_t au_gen;
+	int hide_cursor;	/* smolrfb_hide_cursor() */
+	int want_rel;		/* smolrfb_pointer_relative() */
 };
 
 static inline void smolrfb_client_kill(struct smolrfb_client *c)
@@ -365,6 +381,36 @@ static inline void smolrfb_pack_pixels(const struct smolrfb_client *c,
 	}
 }
 
+/* The cursor and pointer-type rectangles a client is owed, inside a
+   FramebufferUpdate whose count the caller has already written. */
+static inline void smolrfb_send_pseudo(struct smolrfb *s,
+				       struct smolrfb_client *c)
+{
+	if (c->cur_pending) {
+		/* one pixel, mask clear: nothing drawn */
+		unsigned int b, bytes = c->pf_bpp / 8u;
+
+		smolrfb_out_u16(c, 0);
+		smolrfb_out_u16(c, 0);
+		smolrfb_out_u16(c, 1);
+		smolrfb_out_u16(c, 1);
+		smolrfb_out_u32(c, SMOLRFB_ENC_RICH_CURSOR);
+		for (b = 0; b < bytes; b++)
+			smolrfb_out_u8(c, 0);
+		smolrfb_out_u8(c, 0);		/* the mask row */
+		c->cur_pending = 0;
+	}
+	if (c->pt_pending) {
+		smolrfb_out_u16(c, (uint16_t) (s->want_rel ? 0 : 1));
+		smolrfb_out_u16(c, 0);
+		smolrfb_out_u16(c, (uint16_t) s->w);
+		smolrfb_out_u16(c, (uint16_t) s->h);
+		smolrfb_out_u32(c, SMOLRFB_ENC_POINTER_TYPE);
+		c->pt_rel = (uint8_t) (s->want_rel != 0);
+		c->pt_pending = 0;
+	}
+}
+
 static inline void smolrfb_send_update(struct smolrfb *s,
 				       struct smolrfb_client *c)
 {
@@ -379,8 +425,17 @@ static inline void smolrfb_send_update(struct smolrfb *s,
 	uint8_t *wire;
 	int y;
 
+	int npseudo = (c->cur_pending ? 1 : 0) + (c->pt_pending ? 1 : 0);
+
 	if (w <= 0 || h <= 0 || !s->fb) {
 		smolrfb_client_reset_damage(c);
+		if (npseudo) {
+			smolrfb_out_u8(c, 0);
+			smolrfb_out_u8(c, 0);
+			smolrfb_out_u16(c, (uint16_t) npseudo);
+			smolrfb_send_pseudo(s, c);
+			c->req_pending = 0;
+		}
 		return;
 	}
 
@@ -413,7 +468,8 @@ static inline void smolrfb_send_update(struct smolrfb *s,
 
 	smolrfb_out_u8(c, 0);			/* FramebufferUpdate */
 	smolrfb_out_u8(c, 0);			/* padding */
-	smolrfb_out_u16(c, 1);			/* one rectangle */
+	smolrfb_out_u16(c, (uint16_t) (1 + npseudo));
+	smolrfb_send_pseudo(s, c);
 	smolrfb_out_u16(c, (uint16_t) x0);
 	smolrfb_out_u16(c, (uint16_t) y0);
 	smolrfb_out_u16(c, (uint16_t) w);
@@ -493,12 +549,21 @@ static inline size_t smolrfb_handle_message(struct smolrfb *s,
 		 * entry that changes anything is QEMU audio.
 		 */
 		c->ds_offered = 0;
+		c->cur_offered = 0;
+		c->pt_offered = 0;
 		for (i = 0; i < cnt; i++) {
 			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_QEMU_AUDIO)
 				audio = 1;
 			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_DESKTOP_SIZE)
 				c->ds_offered = 1;
+			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_RICH_CURSOR)
+				c->cur_offered = 1;
+			if (smolrfb_get32(p + 4 + 4 * i) == SMOLRFB_ENC_POINTER_TYPE)
+				c->pt_offered = 1;
 		}
+		c->cur_pending = c->cur_offered && s->hide_cursor;
+		c->pt_pending = c->pt_offered;
+		c->pt_rel = 0;
 		c->au_offered = (uint8_t) audio;
 		if (!audio) {
 			/* It can no longer parse what we would send */
@@ -879,6 +944,37 @@ static inline void smolrfb_damage(struct smolrfb *s, int x, int y, int w, int h)
 			smolrfb_client_damage(&s->cl[i], x, y, x + w, y + h);
 }
 
+/* Hide every viewer's own cursor (those that listed Cursor), or show it
+   again (they get it back on their next SetEncodings: a transparent
+   cursor cannot be withdrawn, so turning it off only stops new ones). */
+static inline void smolrfb_hide_cursor(struct smolrfb *s, int on)
+{
+	int i;
+
+	s->hide_cursor = on;
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++)
+		if (s->cl[i].st == SMOLRFB_C_READY && s->cl[i].cur_offered && on)
+			s->cl[i].cur_pending = 1;
+}
+
+/* Ask the viewers that listed QEMU's pointer type change for relative
+   motion (on) or absolute positions (off). */
+static inline void smolrfb_pointer_relative(struct smolrfb *s, int on)
+{
+	int i;
+
+	s->want_rel = on;
+	for (i = 0; i < SMOLRFB_MAX_CLIENTS; i++)
+		if (s->cl[i].st == SMOLRFB_C_READY && s->cl[i].pt_offered)
+			s->cl[i].pt_pending = 1;
+}
+
+/* Is client k sending relative motion (0x7FFF-centred) now? */
+static inline int smolrfb_client_relative(const struct smolrfb *s, int k)
+{
+	return k >= 0 && k < SMOLRFB_MAX_CLIENTS && s->cl[k].pt_rel;
+}
+
 static inline void smolrfb_damage_all(struct smolrfb *s)
 {
 	smolrfb_damage(s, 0, 0, s->w, s->h);
@@ -1237,7 +1333,7 @@ static inline int smolrfb_poll(struct smolrfb *s, int timeout_ms)
 			smolrfb_client_write(c);
 			continue;
 		}
-		if (!smolrfb_client_has_damage(c))
+		if (!smolrfb_client_has_damage(c) && !c->cur_pending && !c->pt_pending)
 			continue;	/* incremental with nothing new: stay silent */
 		smolrfb_send_update(s, c);
 		if (c->st != SMOLRFB_C_DEAD)
